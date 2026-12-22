@@ -150,6 +150,276 @@ function titleFor(item) {
         item.IndexNumber && item.ParentIndexNumber != null ? `S${item.ParentIndexNumber} E${item.IndexNumber}` : '';
     return [item.SeriesName, no, item.Name].filter(Boolean).join(' · ') || 'Playback';
 }
+// Only return a connection category. A loopback endpoint may be a reverse
+// proxy; it is not evidence that a stream is being watched on the LAN.
+function connectionLabel(endpoint) {
+    const address = String(endpoint || '')
+        .trim()
+        .toLowerCase()
+        .replace(/^\[([^\]]+)\](?::\d+)?$/, '$1')
+        .replace(/^::ffff:/, '')
+        .replace(/^(\d+\.\d+\.\d+\.\d+):\d+$/, '$1');
+    if (!address) return 'Unknown network';
+    if (address === '::1' || address === 'localhost' || /^127\./.test(address)) return 'Proxy / loopback';
+    if (/^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|169\.254\.)/.test(address)) return 'Private IPv4';
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(address)) return 'Remote IPv4';
+    if (address.includes(':'))
+        return /^(f[cd][\da-f]{2}|fe[89ab][\da-f]):/.test(address) ? 'Private IPv6' : 'Remote IPv6';
+    return 'Unknown network';
+}
+const codecNames = {
+    hevc: 'HEVC',
+    h265: 'HEVC',
+    h264: 'H.264',
+    avc: 'H.264',
+    ac3: 'AC-3',
+    eac3: 'E-AC-3',
+    truehd: 'TrueHD',
+    subrip: 'SRT',
+    hdmv_pgs_subtitle: 'PGS'
+};
+const accelerationNames = {
+    nvenc: 'NVENC',
+    qsv: 'Quick Sync',
+    vaapi: 'VA-API',
+    videotoolbox: 'VideoToolbox',
+    amf: 'AMF',
+    v4l2m2m: 'V4L2',
+    rkmpp: 'RKMPP'
+};
+function codec(name) {
+    const key = String(name || '').toLowerCase();
+    return codecNames[key] || key.toUpperCase() || 'Unknown';
+}
+function rate(value) {
+    return value > 0
+        ? value < 1000000
+            ? `${Math.round(value / 1000)} kbps`
+            : `${(value / 1000000).toFixed(2)} Mbps`
+        : '';
+}
+function channels(count) {
+    return { 1: 'Mono', 2: 'Stereo', 6: '5.1', 8: '7.1' }[count] || (count ? `${count} ch` : '');
+}
+function resolution(width, height) {
+    return width && height ? `${width}×${height}` : height ? `${height}p` : '';
+}
+function signal(video) {
+    const tags = {
+        DOVIWithHDR10Plus: 'Dolby Vision / HDR10+',
+        DOVIWithHDR10: 'Dolby Vision / HDR10',
+        DOVI: 'Dolby Vision',
+        HDR10Plus: 'HDR10+'
+    };
+    const type = video?.VideoRangeType;
+    return tags[type] || (type && type !== 'Unknown' ? type : video?.VideoRange === 'Unknown' ? '' : video?.VideoRange);
+}
+const joinInfo = (...bits) => bits.filter(Boolean).join(' · ');
+function pipeline(session, job) {
+    const item = session.NowPlayingItem,
+        play = session.PlayState || {};
+    const source = item.MediaSources?.find((v) => id(v.Id) === id(play.MediaSourceId)) || item;
+    const streams = source.MediaStreams || [];
+    const pick = (kind, index) => {
+        const tracks = streams.filter((t) => t.Type === kind && !t.IsExternal && !t.IsAttachedPicture);
+        if (index != null && index >= 0) return streams.find((t) => t.Type === kind && t.Index === index);
+        return tracks.find((t) => t.IsDefault) || tracks[0];
+    };
+    const video = pick('Video'),
+        audio = pick('Audio', play.AudioStreamIndex);
+    const sub =
+        play.SubtitleStreamIndex >= 0 && play.SubtitleStreamIndex != null
+            ? pick('Subtitle', play.SubtitleStreamIndex)
+            : null;
+    const tx = play.PlayMethod === 'DirectPlay' ? null : session.TranscodingInfo;
+    const direct = play.PlayMethod === 'DirectPlay',
+        remux = !!tx && tx.IsVideoDirect && tx.IsAudioDirect;
+    const videoCopy = direct || tx?.IsVideoDirect === true;
+    const audioCopy = direct || tx?.IsAudioDirect === true;
+    const network = joinInfo(job?.connection || connectionLabel(session.RemoteEndPoint), job?.protocol);
+    if (!tx) job = null;
+    // An audio-only remux cannot claim a video encoder, even if an earlier
+    // session check-in still contains hardware metadata.
+    const deviceVerified = !videoCopy && Number.isInteger(job?.gpuIndex) && job.gpuIndex >= 0;
+    const hardware = String(tx?.HardwareAccelerationType || '').toLowerCase();
+    const encoder = String(job?.videoEncoder || '').toLowerCase();
+    const engine = encoder.endsWith('_nvenc')
+        ? 'NVENC'
+        : encoder.endsWith('_qsv')
+          ? 'Quick Sync'
+          : encoder.endsWith('_vaapi')
+            ? 'VA-API'
+            : accelerationNames[hardware];
+    const videoMode = videoCopy
+        ? 'Copy'
+        : !tx
+          ? 'Unknown'
+          : /^(libx26[45]|libsvtav1|libvpx|mpeg[24]video)/.test(encoder)
+            ? 'SW · CPU'
+            : engine
+              ? `HW · ${engine}`
+              : hardware === 'none'
+                ? 'SW · CPU'
+                : 'Unconfirmed';
+    const audioMode = audioCopy ? 'Copy' : tx?.AudioCodec ? 'SW · CPU' : 'Unknown';
+    const method = direct
+        ? 'Direct play'
+        : remux
+          ? 'Remux'
+          : tx && videoCopy && !audioCopy
+            ? 'Audio transcode'
+            : tx || play.PlayMethod === 'Transcode'
+              ? 'Transcode'
+              : play.PlayMethod === 'DirectStream'
+                ? 'Direct stream'
+                : 'Playback';
+    const gpu = deviceVerified ? `GPU ${job.gpuIndex}` : null;
+    const model = job?.gpuName?.replace(/-PCIE-/i, ' · ').replace(/^Tesla /, '');
+    const inputVideo = joinInfo(
+        resolution(video?.Width || source.Width || item.Width, video?.Height || source.Height || item.Height),
+        codec(video?.Codec),
+        signal(video)
+    );
+    const outputVideo = videoCopy
+        ? 'Unchanged'
+        : tx?.VideoCodec
+          ? joinInfo(resolution(tx.Width, tx.Height), codec(tx.VideoCodec), job?.outputSdr ? 'SDR' : null)
+          : 'Not reported';
+    const inputAudio = joinInfo(codec(audio?.Codec), audio?.ChannelLayout || channels(audio?.Channels));
+    const outputAudio = audioCopy
+        ? 'Unchanged'
+        : tx?.AudioCodec
+          ? joinInfo(codec(tx.AudioCodec), channels(tx.AudioChannels))
+          : 'Not reported';
+    const reasons = Array.isArray(tx?.TranscodeReasons) ? tx.TranscodeReasons : [];
+    const target = rate(tx?.Bitrate);
+    const delivered = direct && !target ? rate(source.Bitrate || (video?.BitRate || 0) + (audio?.BitRate || 0)) : '';
+    const more = [
+        ['Client', joinInfo(session.Client, session.ApplicationVersion)],
+        [
+            'Container',
+            joinInfo(
+                [source.Container?.split(',')[0]?.toUpperCase(), tx?.Container?.toUpperCase()]
+                    .filter(Boolean)
+                    .join(' → '),
+                job?.hls ? 'HLS' : null
+            )
+        ],
+        [
+            'Source',
+            joinInfo(
+                video?.BitDepth ? `${video.BitDepth}-bit` : null,
+                video?.AverageFrameRate ? `${Number(video.AverageFrameRate.toFixed(2))} fps` : null,
+                rate(video?.BitRate),
+                audio?.BitRate ? `${rate(audio.BitRate)} audio` : null
+            )
+        ],
+        [
+            'Video decode',
+            videoCopy
+                ? null
+                : job?.decoder === 'cuda'
+                  ? 'HW · CUDA / NVDEC'
+                  : job?.decoder === 'software'
+                    ? 'SW · CPU'
+                    : null
+        ],
+        ['Video encode', !videoCopy && job?.videoEncoder && job.videoEncoder !== 'copy' ? job.videoEncoder : null],
+        ['Audio encode', !audioCopy && job?.audioEncoder && job.audioEncoder !== 'copy' ? job.audioEncoder : null],
+        ['Processing', !videoCopy && job?.toneMapped ? 'HDR tone mapping' : null],
+        ['Subtitles', sub ? joinInfo(codec(sub.Codec), sub.Language) : play.SubtitleStreamIndex === -1 ? 'Off' : null],
+        [
+            'Encoder',
+            joinInfo(
+                tx?.Framerate > 0 ? `${Math.round(tx.Framerate)} fps` : null,
+                tx?.CompletionPercentage != null
+                    ? `${Math.min(100, Math.round(tx.CompletionPercentage))}% encoded`
+                    : null
+            )
+        ],
+        [
+            'Reason',
+            reasons
+                .filter((r) => r && r !== 'None')
+                .map((r) =>
+                    String(r)
+                        .replace(/([a-z])([A-Z])/g, '$1 $2')
+                        .replace(/Not Supported/g, 'unsupported')
+                )
+                .join(', ')
+        ]
+    ];
+    return {
+        method,
+        connection: network,
+        target,
+        delivered,
+        video: video || tx?.VideoCodec ? [inputVideo, outputVideo, videoMode] : null,
+        audio: audio || tx?.AudioCodec ? [inputAudio, outputAudio, audioMode] : null,
+        gpu: gpu ? joinInfo(gpu, model) : null,
+        missingGpu: !gpu && !videoCopy && videoMode.startsWith('HW'),
+        more: more.filter((pair) => pair[1])
+    };
+}
+function streamPanel(stream, expanded) {
+    const d = stream.technical;
+    const wrap = div(
+        'ar-stream',
+        div('ar-link', el('strong', '', d.method), text('', d.connection)),
+        (d.target || d.delivered) &&
+            div(
+                'ar-target',
+                text('', d.target ? 'Output bitrate' : 'Source bitrate'),
+                el('strong', '', d.target || d.delivered)
+            )
+    );
+    for (const [name, track] of [
+        ['Video', d.video],
+        ['Audio', d.audio]
+    ]) {
+        if (!track) continue;
+        const [from, to, mode] = track;
+        const label = mode.startsWith('HW') ? 'ar-hw' : mode.startsWith('SW') ? 'ar-sw' : '';
+        wrap.append(
+            div(
+                'ar-track-row',
+                div('ar-link', el('strong', '', name), text('ar-mode ' + label, mode)),
+                div('ar-source', from),
+                to !== 'Unchanged' && div('ar-output-format', text('ar-arrow', '→'), text('', to))
+            )
+        );
+    }
+    if (d.gpu) wrap.append(div('ar-gpu', d.gpu));
+    else if (d.missingGpu) wrap.append(div('ar-unknown', 'No active GPU verified'));
+    const details = el('details', 'ar-stream-more', el('summary', '', 'Stream details'));
+    const facts = el('dl', '');
+    for (const [k, v] of d.more) facts.append(el('dt', '', k), el('dd', '', v));
+    details.append(facts);
+    details.open = expanded.has(stream.key);
+    details.addEventListener('toggle', () => {
+        if (!details.isConnected) return;
+        if (details.open) expanded.add(stream.key);
+        else expanded.delete(stream.key);
+    });
+    wrap.append(details);
+    return wrap;
+}
+async function jobFacts(sessions) {
+    const lookup = new Map();
+    if (!sessions.some((s) => s.NowPlayingItem)) return lookup;
+    const facts = await optional(report('stream_details'));
+    if (!Array.isArray(facts)) return lookup;
+    for (const entry of facts) {
+        if (!entry.sessionId || !entry.itemId) continue;
+        lookup.set(entry.sessionId + ':' + id(entry.itemId), {
+            connection: entry.connection,
+            protocol: entry.protocol,
+            ...entry.encoder
+        });
+    }
+    return lookup;
+}
+
 function stoppedAt(events, user, started, item) {
     // Legacy rows were timestamped when the 20-second qualification timer fired.
     // Show a stop only when an actual matching start and stop are available.
@@ -181,6 +451,7 @@ async function users(q, live) {
     ]);
     const allowed = new Map(profiles.filter((x) => !x.in_list).map((x) => [id(x.id), x.name]));
     const ignored = new Set(profiles.filter((x) => x.in_list).map((x) => id(x.id)));
+    const facts = await jobFacts(sessions || []);
     const now = Date.now();
     const rows = new Map();
     for (const row of data) {
@@ -210,7 +481,10 @@ async function users(q, live) {
         // Never add a synthetic play to the recorded counters, even on the first check-in.
         if (!rows.has(user)) rows.set(user, { user, name: allowed.get(user), count: 0, seconds: 0, active: [] });
         const r = rows.get(user);
+        const key = s.Id + ':' + id(item.Id);
         r.active.push({
+            key,
+            technical: pipeline(s, facts.get(key)),
             paused: Boolean(s.PlayState?.IsPaused),
             title: titleFor(item),
             device: s.DeviceName || s.Client,
@@ -225,7 +499,7 @@ async function users(q, live) {
     cards.sort((a, b) => Number(!!b.active.length) - Number(!!a.active.length) || latest(b) - latest(a));
     return { cards, now, missing: live && !sessions };
 }
-function userCard(row, now, live) {
+function userCard(row, now, live, expanded) {
     const initial = (row.name || '?').slice(0, 1).toUpperCase();
     const avatar = div('ar-avatar', initial);
     if (row.picture && /^[\da-f]{32}$/.test(row.user)) {
@@ -250,6 +524,7 @@ function userCard(row, now, live) {
                 div('ar-dim', device)
             );
             if (stream.length) body.append(setProgress(div('ar-track'), stream.pos / stream.length));
+            body.append(streamPanel(stream, expanded));
         }
     } else {
         const t = row.stop || row.start;
@@ -269,10 +544,12 @@ function userCard(row, now, live) {
     card.dataset.seconds = String(row.seconds);
     return card;
 }
-function renderUsers({ cards, now, missing }, live) {
+function renderUsers({ cards, now, missing }, live, expanded) {
+    const active = new Set(cards.flatMap((r) => r.active.map((v) => v.key)));
+    for (const key of expanded) if (!active.has(key)) expanded.delete(key);
     const total = sum(cards.map((r) => r.count)),
         seconds = sum(cards.map((r) => r.seconds));
-    const list = div('ar-list', ...cards.map((r) => userCard(r, now, live)));
+    const list = div('ar-list', ...cards.map((r) => userCard(r, now, live, expanded)));
     return div(
         'ar-report',
         summary(
@@ -581,7 +858,7 @@ export default function Reports(view, params) {
     root.classList.add('ar-reports');
     root.dataset.report = name;
     const ui = setup(root, index);
-    const state = { open: new Set(), reload: () => load(true) };
+    const state = { open: new Set(), expanded: new Set(), reload: () => load(true) };
     let visible = false,
         timer,
         epoch = 0,
@@ -663,7 +940,7 @@ export default function Reports(view, params) {
             if (index === 0 || sig !== cached || force || (index === 1 && state.open.size)) {
                 let content;
                 if (!raw) content = empty(lastTypes === '[]' ? 'No recorded media types.' : 'Select a media type.');
-                else if (index === 0) content = renderUsers(raw, following);
+                else if (index === 0) content = renderUsers(raw, following, state.expanded);
                 else if (index === 1) content = playback(raw, dataType === 'time', state, filter, relevant);
                 else if (index === 2)
                     content = div(
@@ -674,7 +951,7 @@ export default function Reports(view, params) {
                 else if (index === 3) content = usage(raw, state);
                 else content = histogram(raw, state);
                 // Keep keyboard focus on the same chart control across refreshes.
-                const selector = 'button, select';
+                const selector = 'button, select, summary';
                 const focused = ui.body.contains(document.activeElement)
                     ? [...ui.body.querySelectorAll(selector)].indexOf(document.activeElement)
                     : -1;

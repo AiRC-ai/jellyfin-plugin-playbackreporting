@@ -37,6 +37,7 @@ namespace Jellyfin.Plugin.PlaybackReporting
     public class EventMonitorEntryPoint : IHostedService, IDisposable
     {
         private readonly ISessionManager _sessionManager;
+        private readonly StreamDiagnostics _diagnostics;
         private readonly IServerConfigurationManager _config;
         private readonly ILogger<EventMonitorEntryPoint> _logger;
         private readonly ILoggerFactory _loggerFactory;
@@ -48,8 +49,10 @@ namespace Jellyfin.Plugin.PlaybackReporting
             ISessionManager sessionManager,
             IServerConfigurationManager config,
             ILoggerFactory loggerFactory,
-            IFileSystem fileSystem)
+            IFileSystem fileSystem,
+            StreamDiagnostics diagnostics)
         {
+            _diagnostics = diagnostics;
             _loggerFactory = loggerFactory;
             _logger = loggerFactory.CreateLogger<EventMonitorEntryPoint>();
             _sessionManager = sessionManager;
@@ -64,6 +67,7 @@ namespace Jellyfin.Plugin.PlaybackReporting
                 return;
             }
 
+            _diagnostics.Observe(e);
             string key = $"{e.DeviceId}-{e.Users[0].Id:N}-{e.Item.Id:N}";
             lock (_trackers)
             {
@@ -81,6 +85,7 @@ namespace Jellyfin.Plugin.PlaybackReporting
                 return;
             }
 
+            _diagnostics.Observe(e);
             string key = $"{e.DeviceId}-{e.Users[0].Id:N}-{e.Item.Id:N}";
             lock (_trackers)
             {
@@ -103,6 +108,7 @@ namespace Jellyfin.Plugin.PlaybackReporting
                 return;
             }
 
+            _diagnostics.Observe(e, start: true);
             string key = $"{e.DeviceId}-{e.Users[0].Id:N}-{e.Item.Id:N}";
             var tracker = new PlaybackTracker(e.IsPaused);
             lock (_trackers)
@@ -284,6 +290,7 @@ namespace Jellyfin.Plugin.PlaybackReporting
             repo.Initialize();
             _repository = repo;
 
+            _sessionManager.SessionEnded += _diagnostics.EndSession;
             _sessionManager.PlaybackStart += SessionManager_PlaybackStart;
             _sessionManager.PlaybackStopped += SessionManager_PlaybackStop;
             _sessionManager.PlaybackProgress += SessionManager_PlaybackProgress;
@@ -293,6 +300,7 @@ namespace Jellyfin.Plugin.PlaybackReporting
 
         public Task StopAsync(CancellationToken cancellationToken)
         {
+            _sessionManager.SessionEnded -= _diagnostics.EndSession;
             _sessionManager.PlaybackStart -= SessionManager_PlaybackStart;
             _sessionManager.PlaybackStopped -= SessionManager_PlaybackStop;
             _sessionManager.PlaybackProgress -= SessionManager_PlaybackProgress;
