@@ -16,6 +16,7 @@ along with this program. If not, see<http://www.gnu.org/licenses/>.
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net.Mime;
@@ -36,7 +37,7 @@ namespace Jellyfin.Plugin.PlaybackReporting.Api
     [Authorize(Policy = Policies.RequiresElevation)]
     [Route("user_usage_stats")]
     [Produces(MediaTypeNames.Application.Json)]
-    public class PlaybackReportingActivityController : ControllerBase
+    public class PlaybackReportingActivityController : ControllerBase, IDisposable
     {
         private readonly ILogger<PlaybackReportingActivityController> _logger;
         private readonly ILoggerFactory _loggerFactory;
@@ -58,11 +59,12 @@ namespace Jellyfin.Plugin.PlaybackReporting.Api
             _config = config;
             _userManager = userManager;
 
-            _logger.LogInformation("PlaybackReportingActivityController Loaded");
-            var repo = new ActivityRepository(loggerFactory.CreateLogger<ActivityRepository>(), _config.ApplicationPaths, _fileSystem);
-            //repo.Initialize();
-            _repository = repo;
+            _repository = new ActivityRepository(loggerFactory.CreateLogger<ActivityRepository>(), _config.ApplicationPaths, _fileSystem);
         }
+
+        // A new controller is created per request. Dispose its SQLite connection
+        // when MVC releases the controller, including on repeated report refreshes.
+        public void Dispose() => _repository.Dispose();
 
         /// <summary>
         /// Gets types filter list items.
@@ -76,17 +78,17 @@ namespace Jellyfin.Plugin.PlaybackReporting.Api
         }
 
         /// <summary>
-        /// Gets a report of the available activity per hour.
+        /// Gets each user's latest recorded play and totals.
         /// </summary>
         /// <param name="days">Number of Days</param>
-        /// <param name="endDate">Optional. End date of the report in yyyy-MM-dd format. Defaults to <see cref="DateTime.Now"/>.</param>
+        /// <param name="endDate">Optional. End date of the report in yyyy-MM-dd format. Defaults to today in the selected time zone.</param>
         /// <response code="200">Report returned.</response>
         /// <returns></returns>
         [HttpGet("user_activity")]
         [ProducesResponseType(StatusCodes.Status200OK)]
-        public ActionResult GetUserReport([FromQuery] int days, [FromQuery] DateTime? endDate, [FromQuery] float? timezoneOffset)
+        public ActionResult GetUserReport([FromQuery] int days, [FromQuery] DateTime? endDate, [FromQuery] float? timezoneOffset, [FromQuery] string? timeZoneId = null)
         {
-            List<Dictionary<string, object>> report = _repository.GetUserReport(days, endDate ?? DateTime.Now, timezoneOffset ?? 0);
+            List<Dictionary<string, object>> report = _repository.GetUserReport(new ReportPeriod(days, endDate, timezoneOffset, timeZoneId));
 
             foreach(var user_info in report)
             {
@@ -100,7 +102,7 @@ namespace Jellyfin.Plugin.PlaybackReporting.Api
                 user_info.Add("has_image", has_image);
 
                 DateTime last_seen = (DateTime)user_info["latest_date"];
-                TimeSpan time_ago = DateTime.Now.Subtract(last_seen);
+                TimeSpan time_ago = DateTime.UtcNow.Subtract(last_seen);
 
                 string last_seen_string = GetLastSeenString(time_ago);
                 if (last_seen_string == "")
@@ -110,7 +112,7 @@ namespace Jellyfin.Plugin.PlaybackReporting.Api
                 user_info.Add("last_seen", last_seen_string);
 
                 long seconds = (long)user_info["total_time"];
-                TimeSpan total_time = new TimeSpan(10000000L * seconds);
+                TimeSpan total_time = TimeSpan.FromSeconds(seconds);
 
                 string time_played = GetLastSeenString(total_time);
                 if (time_played == "")
@@ -200,13 +202,13 @@ namespace Jellyfin.Plugin.PlaybackReporting.Api
         /// Gets activity for {USER} for {Date} formatted as yyyy-MM-dd.
         /// </summary>
         /// <param name="userId">User Id.</param>
-        /// <param name="date">UTC DateTime, Format yyyy-MM-dd.</param>
+        /// <param name="date">Calendar date in the selected time zone, yyyy-MM-dd.</param>
         /// <param name="filter">Comma separated list of media types to filter (movies,series).</param>
         /// <response code="200">Activity returned.</response>
         /// <returns></returns>
         [HttpGet("{userId}/{date}/GetItems")]
         [ProducesResponseType(StatusCodes.Status200OK)]
-        public ActionResult GetUserReportData([FromRoute] string userId, [FromRoute] string date, [FromQuery] string? filter, [FromQuery] float? timezoneOffset)
+        public ActionResult GetUserReportData([FromRoute] string userId, [FromRoute] string date, [FromQuery] string? filter, [FromQuery] float? timezoneOffset, [FromQuery] string? timeZoneId = null)
         {
             string[] filter_tokens = Array.Empty<string>();
             if (filter != null)
@@ -214,7 +216,13 @@ namespace Jellyfin.Plugin.PlaybackReporting.Api
                 filter_tokens = filter.Split(',');
             }
 
-            List<Dictionary<string, string>> results = _repository.GetUsageForUser(date, userId, filter_tokens, timezoneOffset ?? 0);
+            if (!DateTime.TryParseExact(date, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day))
+            {
+                return BadRequest("Expected a calendar date in yyyy-MM-dd format.");
+            }
+
+            var period = new ReportPeriod(1, day, timezoneOffset, timeZoneId);
+            List<Dictionary<string, string>> results = _repository.GetUsageForUser(period, userId, filter_tokens);
 
             List<Dictionary<string, object>> user_activity = new List<Dictionary<string, object>>();
 
@@ -300,7 +308,7 @@ namespace Jellyfin.Plugin.PlaybackReporting.Api
         /// <returns></returns>
         [HttpGet("PlayActivity")]
         [ProducesResponseType(StatusCodes.Status200OK)]
-        public ActionResult GetUsageStats(int days, DateTime? endDate, string? filter, string? dataType, [FromQuery] float? timezoneOffset)
+        public ActionResult GetUsageStats(int days, DateTime? endDate, string? filter, string? dataType, [FromQuery] float? timezoneOffset, [FromQuery] string? timeZoneId = null)
         {
             string[] filter_tokens = Array.Empty<string>();
             if (filter != null)
@@ -308,9 +316,9 @@ namespace Jellyfin.Plugin.PlaybackReporting.Api
                 filter_tokens = filter.Split(',');
             }
 
-            endDate ??= DateTime.Now;
+            var period = new ReportPeriod(days, endDate, timezoneOffset, timeZoneId);
 
-            Dictionary<String, Dictionary<string, int>> results = _repository.GetUsageForDays(days, endDate.Value, filter_tokens, dataType, timezoneOffset ?? 0);
+            Dictionary<String, Dictionary<string, int>> results = _repository.GetUsageForDays(period, filter_tokens, dataType);
 
             // add empty user for labels
             results.Add("labels_user", new Dictionary<string, int>());
@@ -322,10 +330,10 @@ namespace Jellyfin.Plugin.PlaybackReporting.Api
 
                 // fill in missing dates for time period
                 SortedDictionary<string, int> userUsageByDate = new SortedDictionary<string, int>();
-                DateTime from_date = endDate.Value.AddDays(days * -1 + 1);
-                while (from_date <= endDate.Value)
+                DateTime from_date = period.FirstDay;
+                while (from_date < period.EndExclusive)
                 {
-                    string date_string = from_date.ToString("yyyy-MM-dd");
+                    string date_string = from_date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
                     if (user_usage.ContainsKey(date_string) == false)
                     {
                         userUsageByDate.Add(date_string, 0);
@@ -377,7 +385,7 @@ namespace Jellyfin.Plugin.PlaybackReporting.Api
         /// <returns></returns>
         [HttpGet("HourlyReport")]
         [ProducesResponseType(StatusCodes.Status200OK)]
-        public ActionResult GetHourlyReport(int days, DateTime? endDate, string? filter, [FromQuery] float? timezoneOffset)
+        public ActionResult GetHourlyReport(int days, DateTime? endDate, string? filter, [FromQuery] float? timezoneOffset, [FromQuery] string? timeZoneId = null)
         {
             string[] filter_tokens = Array.Empty<string>();
             if (filter != null)
@@ -385,9 +393,9 @@ namespace Jellyfin.Plugin.PlaybackReporting.Api
                 filter_tokens = filter.Split(',');
             }
 
-            endDate ??= DateTime.Now;
+            var period = new ReportPeriod(days, endDate, timezoneOffset, timeZoneId);
 
-            SortedDictionary<string, int> report = _repository.GetHourlyUsageReport(days, endDate.Value, filter_tokens, timezoneOffset ?? 0);
+            SortedDictionary<string, int> report = _repository.GetHourlyUsageReport(period, filter_tokens);
 
             for (int day = 0; day < 7; day++)
             {
@@ -414,9 +422,9 @@ namespace Jellyfin.Plugin.PlaybackReporting.Api
         /// <returns></returns>
         [HttpGet("{breakdownType}/BreakdownReport")]
         [ProducesResponseType(StatusCodes.Status200OK)]
-        public ActionResult GetBreakdownReport([FromRoute] string breakdownType, int days, DateTime? endDate, [FromQuery] float? timezoneOffset)
+        public ActionResult GetBreakdownReport([FromRoute] string breakdownType, int days, DateTime? endDate, [FromQuery] float? timezoneOffset, [FromQuery] string? timeZoneId = null)
         {
-            List<Dictionary<string, object>> report = _repository.GetBreakdownReport(days, endDate ?? DateTime.Now, breakdownType, timezoneOffset ?? 0);
+            List<Dictionary<string, object>> report = _repository.GetBreakdownReport(new ReportPeriod(days, endDate, timezoneOffset, timeZoneId), breakdownType);
 
             if (breakdownType == "UserId")
             {
@@ -452,7 +460,7 @@ namespace Jellyfin.Plugin.PlaybackReporting.Api
         /// <returns></returns>
         [HttpGet("DurationHistogramReport")]
         [ProducesResponseType(StatusCodes.Status200OK)]
-        public ActionResult GetDurationHistogramReport(int days, DateTime? endDate, string? filter)
+        public ActionResult GetDurationHistogramReport(int days, DateTime? endDate, string? filter, [FromQuery] float? timezoneOffset = null, [FromQuery] string? timeZoneId = null)
         {
             string[] filter_tokens = Array.Empty<string>();
             if (filter != null)
@@ -460,7 +468,7 @@ namespace Jellyfin.Plugin.PlaybackReporting.Api
                 filter_tokens = filter.Split(',');
             }
 
-            SortedDictionary<int, int> report = _repository.GetDurationHistogram(days, endDate ?? DateTime.Now, filter_tokens);
+            SortedDictionary<int, int> report = _repository.GetDurationHistogram(new ReportPeriod(days, endDate, timezoneOffset, timeZoneId), filter_tokens);
 
             // find max
             int max = -1;
@@ -491,9 +499,9 @@ namespace Jellyfin.Plugin.PlaybackReporting.Api
         /// <returns></returns>
         [HttpGet("GetTvShowsReport")]
         [ProducesResponseType(StatusCodes.Status200OK)]
-        public ActionResult GetTvShowsReport(int days, DateTime? endDate, [FromQuery] float? timezoneOffset)
+        public ActionResult GetTvShowsReport(int days, DateTime? endDate, [FromQuery] float? timezoneOffset, [FromQuery] string? timeZoneId = null)
         {
-            return Ok(_repository.GetTvShowReport(days, endDate ?? DateTime.Now, timezoneOffset ?? 0));
+            return Ok(_repository.GetTvShowReport(new ReportPeriod(days, endDate, timezoneOffset, timeZoneId)));
         }
 
         /// <summary>
@@ -505,9 +513,9 @@ namespace Jellyfin.Plugin.PlaybackReporting.Api
         /// <returns></returns>
         [HttpGet("MoviesReport")]
         [ProducesResponseType(StatusCodes.Status200OK)]
-        public ActionResult GetMovieReport(int days, DateTime? endDate, [FromQuery] float? timezoneOffset)
+        public ActionResult GetMovieReport(int days, DateTime? endDate, [FromQuery] float? timezoneOffset, [FromQuery] string? timeZoneId = null)
         {
-            return Ok(_repository.GetMoviesReport(days, endDate ?? DateTime.Now, timezoneOffset ?? 0));
+            return Ok(_repository.GetMoviesReport(new ReportPeriod(days, endDate, timezoneOffset, timeZoneId)));
         }
 
         public class CustomQueryData
@@ -567,19 +575,19 @@ namespace Jellyfin.Plugin.PlaybackReporting.Api
         {
             String last_seen = "";
 
-            if (span.TotalDays > 365)
+            if (span.Days >= 365)
             {
                 last_seen += GetTimePart((int)(span.TotalDays / 365), "year");
             }
 
-            if ((double)(span.TotalDays % 365) > 7)
+            if (span.Days % 365 >= 7)
             {
                 last_seen += GetTimePart((int)((span.TotalDays % 365) / 7), "week");
             }
 
-            if ((int)(span.TotalDays % 7) > 0)
+            if (span.Days % 365 % 7 > 0)
             {
-                last_seen += GetTimePart((int)(span.TotalDays % 7), "day");
+                last_seen += GetTimePart(span.Days % 365 % 7, "day");
             }
 
             if (span.Hours > 0)

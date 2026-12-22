@@ -41,7 +41,7 @@ namespace Jellyfin.Plugin.PlaybackReporting
         private readonly ILogger<EventMonitorEntryPoint> _logger;
         private readonly ILoggerFactory _loggerFactory;
         private readonly IFileSystem _fileSystem;
-        private readonly Dictionary<string, PlaybackTracker>? playback_trackers = null;
+        private readonly Dictionary<string, PlaybackTracker> _trackers = new();
         private IActivityRepository? _repository;
 
         public EventMonitorEntryPoint(
@@ -55,130 +55,68 @@ namespace Jellyfin.Plugin.PlaybackReporting
             _sessionManager = sessionManager;
             _config = config;
             _fileSystem = fileSystem;
-            playback_trackers = new Dictionary<string, PlaybackTracker>();
         }
 
         private void SessionManager_PlaybackProgress(object? sender, PlaybackProgressEventArgs e)
         {
-            string key = e.DeviceId + "-" + e.Users[0].Id.ToString("N") + "-" + e.Item?.Id.ToString("N");
-            if (playback_trackers != null && playback_trackers.ContainsKey(key))
+            if (e.Users.Count == 0 || e.Item is null)
             {
-                try
-                {
-                    PlaybackTracker tracker = playback_trackers[key];
-                    DateTime now = DateTime.Now;
-                    if (now.Subtract(tracker.LastUpdated).TotalSeconds > 20) // update every 20 seconds
-                    {
-                        tracker.LastUpdated = now;
-                        _logger.LogInformation("Processing playback tracker : {Key}", key);
-                        List<string> event_log = tracker.ProcessProgress(e);
-                        if (event_log.Count > 0)
-                        {
-                            _logger.LogDebug("ProcessProgress : {Events}", string.Join("", event_log));
-                        }
-                        if (tracker.TrackedPlaybackInfo != null)
-                        {
-                            _repository?.UpdatePlaybackAction(tracker.TrackedPlaybackInfo);
-                        }
-                    }
-                }
-                catch (Exception exp)
-                {
-                    playback_trackers.Remove(key);
-                    throw new Exception("Error saving playback state: " + exp.Message);
-                }
+                return;
             }
-            else
+
+            string key = $"{e.DeviceId}-{e.Users[0].Id:N}-{e.Item.Id:N}";
+            lock (_trackers)
             {
-                _logger.LogDebug("Playback progress did not have a tracker : {Key}", key);
+                if (_trackers.TryGetValue(key, out var tracker) && tracker.Update(e.IsPaused))
+                {
+                    _repository?.UpdatePlaybackAction(tracker.TrackedPlaybackInfo!);
+                }
             }
         }
 
         private void SessionManager_PlaybackStop(object? sender, PlaybackStopEventArgs e)
         {
-            string key = e.DeviceId + "-" + e.Users[0].Id.ToString("N") + "-" + e.Item?.Id.ToString("N");
-            if (playback_trackers != null && playback_trackers.ContainsKey(key))
+            if (e.Users.Count == 0 || e.Item is null)
             {
-                _logger.LogInformation("Playback stop tracker found, processing stop : {Key}", key);
-                PlaybackTracker tracker = playback_trackers[key];
-                List<string> event_log = tracker.ProcessStop(e);
-                if (event_log.Count > 0)
-                {
-                    _logger.LogDebug("ProcessProgress : {Events}", string.Join("", event_log));
-                }
-
-                // if playback duration was long enough save the action
-                if (tracker.TrackedPlaybackInfo != null)
-                {
-                    _logger.LogInformation("Saving playback tracking activity in DB");
-                    _repository?.UpdatePlaybackAction(tracker.TrackedPlaybackInfo);
-                }
-                else
-                {
-                    _logger.LogInformation("Playback stop but TrackedPlaybackInfo not found! not storing activity in DB");
-                }
-
-                // remove the playback tracer from the map as we no longer need it.
-                playback_trackers.Remove(key);
+                return;
             }
-            else
+
+            string key = $"{e.DeviceId}-{e.Users[0].Id:N}-{e.Item.Id:N}";
+            lock (_trackers)
             {
-                _logger.LogInformation("Playback stop did not have a tracker : {Key}", key);
+                FinishTracking(key);
+            }
+        }
+
+        private void FinishTracking(string key)
+        {
+            if (_trackers.Remove(key, out var tracker) && tracker.Update(paused: true, force: true))
+            {
+                _repository?.UpdatePlaybackAction(tracker.TrackedPlaybackInfo!);
             }
         }
 
         private void SessionManager_PlaybackStart(object? sender, PlaybackProgressEventArgs e)
         {
-            if (e.MediaInfo == null)
+            if (e.MediaInfo is null || e.Item is null || e.Item.IsThemeMedia || e.Users.Count == 0)
             {
                 return;
             }
 
-            if (e.Item != null && e.Item.IsThemeMedia)
+            string key = $"{e.DeviceId}-{e.Users[0].Id:N}-{e.Item.Id:N}";
+            var tracker = new PlaybackTracker(e.IsPaused);
+            lock (_trackers)
             {
-                // Don't report theme song or local trailer playback
-                return;
+                FinishTracking(key);
+                _trackers.Add(key, tracker);
             }
 
-            if (e.Users.Count == 0)
-            {
-                return;
-            }
-
-            string key = e.DeviceId + "-" + e.Users[0].Id.ToString("N") + "-" + e.Item?.Id.ToString("N");
-            if (playback_trackers != null && playback_trackers.ContainsKey(key))
-            {
-                _logger.LogInformation("Existing tracker found! : " + key);
-
-                PlaybackTracker track = playback_trackers[key];
-                if (track.TrackedPlaybackInfo != null)
-                {
-                    _logger.LogInformation("Saving existing playback tracking activity in DB");
-                    List<string> event_log = new List<string>();
-                    track.CalculateDuration(event_log);
-                    if (event_log.Count > 0)
-                    {
-                        _logger.LogDebug("CalculateDuration : {Events}", string.Join("", event_log));
-                    }
-                    _repository?.UpdatePlaybackAction(track.TrackedPlaybackInfo);
-                }
-
-                _logger.LogInformation("Removing existing tracker : " + key);
-                playback_trackers.Remove(key);
-            }
-
-            _logger.LogInformation("Adding playback tracker : " + key);
-            PlaybackTracker tracker = new PlaybackTracker(_loggerFactory.CreateLogger<PlaybackTracker>());
-            tracker.ProcessStart(e);
-            playback_trackers?.Add(key, tracker);
-
-            // start a task to report playback started
-            _logger.LogInformation("Creating StartPlaybackTimer Task");
-            Task.Run(() => StartPlaybackTimer(e));
-
+            // Keep the 20-second qualification rule for short plays. A timer
+            // for an earlier start must not claim a later replay of the item.
+            _ = StartPlaybackTimer(e, key, tracker);
         }
 
-        public async Task StartPlaybackTimer(PlaybackProgressEventArgs e)
+        private async Task StartPlaybackTimer(PlaybackProgressEventArgs e, string key, PlaybackTracker tracker)
         {
             _logger.LogInformation("StartPlaybackTimer : Entered");
             await Task.Delay(20000);
@@ -248,7 +186,7 @@ namespace Jellyfin.Plugin.PlaybackReporting
 
                     PlaybackInfo play_info = new PlaybackInfo(
                         id: Guid.NewGuid().ToString("N"),
-                        date: DateTime.Now,
+                        date: tracker.Started,
                         clientName: e.ClientName,
                         deviceName: e.DeviceName,
                         playbackMethod: play_method,
@@ -262,20 +200,13 @@ namespace Jellyfin.Plugin.PlaybackReporting
                     {
                         _logger.LogInformation("StartPlaybackTimer : All matches, playback registered");
 
-                        // update tracker with playback info
-                        string key = e.DeviceId + "-" + e.Users[0].Id.ToString("N") + "-" + e.Item?.Id.ToString("N");
-                        if (playback_trackers != null && playback_trackers.ContainsKey(key))
+                        lock (_trackers)
                         {
-                            _logger.LogInformation("Playback tracker found, adding playback info : {Key}", key);
-                            PlaybackTracker tracker = playback_trackers[key];
-                            tracker.TrackedPlaybackInfo = play_info;
-
-                            _logger.LogInformation("Saving playback tracking activity in DB");
-                            _repository?.AddPlaybackAction(tracker.TrackedPlaybackInfo);
-                        }
-                        else
-                        {
-                            _logger.LogInformation("Playback trackler not found : {Key}", key);
+                            if (_trackers.TryGetValue(key, out var current) && ReferenceEquals(current, tracker))
+                            {
+                                tracker.Register(play_info);
+                                _repository?.AddPlaybackAction(play_info);
+                            }
                         }
                     }
                     else
@@ -365,6 +296,10 @@ namespace Jellyfin.Plugin.PlaybackReporting
             _sessionManager.PlaybackStart -= SessionManager_PlaybackStart;
             _sessionManager.PlaybackStopped -= SessionManager_PlaybackStop;
             _sessionManager.PlaybackProgress -= SessionManager_PlaybackProgress;
+            lock (_trackers)
+            {
+                _trackers.Clear();
+            }
 
             return Task.CompletedTask;
         }
